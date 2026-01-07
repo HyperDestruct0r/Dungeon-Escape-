@@ -1,199 +1,352 @@
 import curses
 import random
+import time
+import heapq
 
-# Initial room settings
+# =========================
+# Constants
+# =========================
 ROOM_WIDTH = 6
 ROOM_HEIGHT = 6
 MAX_ROOM_WIDTH = 25
 MAX_ROOM_HEIGHT = 15
+MAX_LEVEL = 50
 
-def intro_screen(stdscr):
-    stdscr.clear()
-    height, width = stdscr.getmaxyx()
+SPIKE = '^'
+SLOW = '~'
 
-    # Title
-    title = "️  Dungeon️ Escape!!! "
-    stdscr.addstr(2, (width - len(title)) // 2, title, curses.A_BOLD)
+# =========================
+# Monster Class
+# =========================
+class Monster:
+    def __init__(self, y, x):
+        self.y = y
+        self.x = x
+        self.path = []
 
-    # Game instructions
-    instructions = [
-        "Welcome to Dungeon Escape!",
-        "",
-        "Your goal: Navigate through the dungeon and reach the exit 'E' in each room.",
-        "Controls:",
-        "  W - Move Up",
-        "  S - Move Down",
-        "  A - Move Left",
-        "  D - Move Right",
-        "",
-        "Beware of walls '#'! You cannot walk through them.",
-        "Hard rooms may appear more frequently as you progress.",
-        "",
-        "Press ENTER to start the game!"
-    ]
+    def move_towards_player(self, room, py, px, fog_radius, smart=False):
+        if smart:
+            # Always recalc path
+            self.path = astar(room, (self.y, self.x), (py, px))
+            if self.path:
+                self.y, self.x = self.path.pop(0)
+            return
 
-    # Print instructions centered horizontally
-    start_y = 5
-    for i, line in enumerate(instructions):
-        stdscr.addstr(start_y + i, (width - len(line)) // 2, line)
+        # Normal movement
+        if abs(self.y - py) <= fog_radius and abs(self.x - px) <= fog_radius:
+            directions = [(0,1),(0,-1),(1,0),(-1,0)]
+            valid = [(dy,dx) for dy,dx in directions if room[self.y+dy][self.x+dx] != '#']
+            if valid:
+                dy,dx = random.choice(valid)
+                self.y += dy
+                self.x += dx
 
-    stdscr.refresh()
+# =========================
+# Fog & Glowing Effect
+# =========================
+def is_fog_room(level):
+    return level >= 15
 
-    # Wait for ENTER key
-    while True:
-        key = stdscr.getkey()
-        if key == '\n':
-            break
+def get_fog_radius(level):
+    if level < 15: return 999
+    if level < 25: return 5
+    if level < 35: return 4
+    return 3
 
+# =========================
+# A* Pathfinding
+# =========================
+def astar(room, start, goal):
+    h = lambda a,b: abs(a[0]-b[0]) + abs(a[1]-b[1])
+    open_set = []
+    heapq.heappush(open_set, (0, start))
+    came_from = {}
+    g_score = {start: 0}
 
-def carve_path(room, start_y, start_x, end_y, end_x):
-    """Carve a guaranteed 4-directional path and return path cells."""
-    y, x = start_y, start_x
-    path_cells = [(y, x)]
-    room[y][x] = '.'
+    while open_set:
+        _, current = heapq.heappop(open_set)
+        if current == goal:
+            path = []
+            while current in came_from:
+                path.append(current)
+                current = came_from[current]
+            path.reverse()
+            return path
+        for dy, dx in [(-1,0),(1,0),(0,-1),(0,1)]:
+            ny, nx = current[0]+dy, current[1]+dx
+            if 0<=ny<len(room) and 0<=nx<len(room[0]) and room[ny][nx] != '#':
+                neighbor = (ny,nx)
+                tentative = g_score[current] + 1
+                if neighbor not in g_score or tentative < g_score[neighbor]:
+                    came_from[neighbor] = current
+                    g_score[neighbor] = tentative
+                    f = tentative + h(neighbor, goal)
+                    heapq.heappush(open_set, (f, neighbor))
+    return []
 
-    while (y, x) != (end_y, end_x):
+# =========================
+# Room / Maze Generation
+# =========================
+def carve_path(room, sy, sx, ey, ex):
+    y, x = sy, sx
+    path = [(y,x)]
+    while (y,x) != (ey,ex):
         directions = []
-        if x < end_x:
-            directions.append((0, 1))
-        elif x > end_x:
-            directions.append((0, -1))
-        if y < end_y:
-            directions.append((1, 0))
-        elif y > end_y:
-            directions.append((-1, 0))
-
+        if x < ex: directions.append((0,1))
+        if x > ex: directions.append((0,-1))
+        if y < ey: directions.append((1,0))
+        if y > ey: directions.append((-1,0))
         dy, dx = random.choice(directions)
         y += dy
         x += dx
         room[y][x] = '.'
-        path_cells.append((y, x))
+        path.append((y,x))
+    room[ey][ex] = 'E'
+    return path
 
-    room[end_y][end_x] = 'E'
-    return path_cells
+def add_hazards(room, level, path_cells):
+    height = len(room)
+    width = len(room[0])
+    candidates = [(y,x) for y in range(1,height-1) for x in range(1,width-1)
+                  if room[y][x]=='.' and (y,x) not in path_cells]
+    if level>=5 and level%5==0:
+        spikes = max(1,len(candidates)//12)
+        slows = max(1,len(candidates)//14)
+        for _ in range(min(spikes,len(candidates))):
+            y,x = random.choice(candidates)
+            room[y][x] = SPIKE
+            candidates.remove((y,x))
+        for _ in range(min(slows,len(candidates))):
+            y,x = random.choice(candidates)
+            room[y][x] = SLOW
+            candidates.remove((y,x))
 
 def generate_room(level, width, height):
-    """Generates a random room with guaranteed path and adaptive difficulty."""
-    # Determine hard room frequency
-    if width < MAX_ROOM_WIDTH or height < MAX_ROOM_HEIGHT:
-        hard_room_interval = 5
-    else:
-        if level < 10:
-            hard_room_interval = 3
-        elif level < 20:
-            hard_room_interval = 2
-        else:
-            hard_room_interval = 1
+    # ===== LEVEL 50 FINAL =====
+    if level == 50:
+        width, height = 25,15
+        room = [['.' for _ in range(width)] for _ in range(height)]
+        for y in range(height):
+            for x in range(width):
+                if y==0 or y==height-1 or x==0 or x==width-1:
+                    room[y][x] = '#'
 
-    # Decide if this is a special room
-    special_room = (level % hard_room_interval == 0)
+        for _ in range(50):
+            y,x = random.randint(1,height-2), random.randint(1,width-2)
+            room[y][x] = '#'
 
-    # Set room type
-    if special_room:
-        room_type = random.choice(['easy', 'hard'])
-    else:
-        room_type = 'normal'
+        py, px = 1,1
+        ey, ex = height-2, width-2
+        room[ey][ex] = ' '  # exit not visible yet
+        path_cells = carve_path(room, py, px, ey, ex)
+        add_hazards(room, level, path_cells)
 
-    # Create empty room
+        monsters = [Monster(height//2, width//2)]
+        return room, "FINAL MAZE", py, px, monsters, (ey,ex)
+
+    # ===== NORMAL ROOMS =====
     room = [['.' for _ in range(width)] for _ in range(height)]
-
-    # Add walls around edges
     for y in range(height):
         for x in range(width):
-            if y == 0 or y == height-1 or x == 0 or x == width-1:
+            if y==0 or y==height-1 or x==0 or x==width-1:
                 room[y][x] = '#'
 
-    # Place player and exit
-    if room_type == 'hard':
-        corners = [(1,1), (1,width-2), (height-2,1), (height-2,width-2)]
-        player_y, player_x = random.choice(corners)
-        exit_y, exit_x = height-1-player_y, width-1-player_x
-    else:
-        while True:
-            player_y = random.randint(1, height-2)
-            player_x = random.randint(1, width-2)
-            if room[player_y][player_x] == '.':
-                break
-        while True:
-            exit_y = random.randint(1, height-2)
-            exit_x = random.randint(1, width-2)
-            if (exit_y, exit_x) != (player_y, player_x):
-                break
+    py, px = random.randint(1,height-2), random.randint(1,width-2)
+    ey, ex = random.randint(1,height-2), random.randint(1,width-2)
+    while (ey,ex)==(py,px):
+        ey, ex = random.randint(1,height-2), random.randint(1,width-2)
+    room[ey][ex] = 'E'
 
-    # Carve guaranteed orthogonal path
-    path_cells = carve_path(room, player_y, player_x, exit_y, exit_x)
+    path_cells = carve_path(room, py, px, ey, ex)
+    add_hazards(room, level, path_cells)
 
-    # Base number of internal walls
-    inner_cells = (width-2)*(height-2)
-    if room_type == 'easy':
-        num_walls = random.randint(max(1, inner_cells//10), max(1, inner_cells//5))
-    elif room_type == 'hard':
-        num_walls = random.randint(inner_cells//2, int(inner_cells*0.7))
-    else:
-        base_min = inner_cells//5 + level
-        base_max = inner_cells//2 + level
-        num_walls = random.randint(base_min, base_max)
+    monsters = []
+    if level>=25 and is_fog_room(level):
+        for _ in range(max(1,(width*height)//50)):
+            while True:
+                y,x = random.randint(1,height-2), random.randint(1,width-2)
+                if room[y][x] == '.':
+                    monsters.append(Monster(y,x))
+                    break
+    return room, "normal", py, px, monsters, None
 
-    # Add random walls avoiding guaranteed path
-    empty_spaces = [(y, x) for y in range(1, height-1)
-                    for x in range(1, width-1)
-                    if room[y][x] == '.' and (y, x) not in path_cells]
-
-    for _ in range(min(num_walls, len(empty_spaces))):
-        y, x = random.choice(empty_spaces)
-        room[y][x] = '#'
-        empty_spaces.remove((y, x))
-
-    return room, room_type, player_y, player_x
-
-def draw_room(stdscr, room, player_y, player_x, room_num, room_type):
+# =========================
+# Draw Room + Fog + Glow
+# =========================
+def draw_room(stdscr, room, py, px, level, room_type, fog_radius, monsters, start_time, glow_timer=None):
     stdscr.clear()
-    stdscr.addstr(0, 0, f"Dungeon Escape - Room {room_num} ({room_type})", curses.A_BOLD)
-    for y, row in enumerate(room):
-        for x, ch in enumerate(row):
-            if y == player_y and x == player_x:
-                stdscr.addch(y+1, x, '@', curses.color_pair(1) | curses.A_BOLD)
-            elif room[y][x] == 'E':
-                stdscr.addch(y+1, x, 'E', curses.color_pair(2) | curses.A_BOLD)
+    elapsed = int(time.time()-start_time)
+    minutes, seconds = divmod(elapsed,60)
+    stdscr.addstr(0,0,f"Level {level} ({room_type}) | Time {minutes:02}:{seconds:02} | Q quit", curses.A_BOLD)
+
+    bar_width = 20
+    filled = int(bar_width*level/MAX_LEVEL)
+    bar = "[" + "#"*filled + "-"*(bar_width-filled) + "]"
+    stdscr.addstr(0,60,f"{bar} {level}/{MAX_LEVEL}")
+
+    for y,row in enumerate(room):
+        for x,ch in enumerate(row):
+            draw_y = y+1
+            dist = max(abs(y-py), abs(x-px))
+            # Fog
+            if is_fog_room(level):
+                if dist > fog_radius:
+                    stdscr.addch(draw_y,x,' ')
+                    continue
+                # Glow effect
+                if glow_timer and fog_radius < dist <= fog_radius+1 and time.time()-glow_timer<0.5:
+                    stdscr.addch(draw_y,x,ch,curses.A_BOLD|curses.color_pair(7))
+                    continue
+            # Normal draw
+            if (y,x)==(py,px):
+                stdscr.addch(draw_y,x,'@',curses.color_pair(2)|curses.A_BOLD)
+            elif ch=='#':
+                stdscr.addch(draw_y,x,'#',curses.color_pair(1))
+            elif ch=='E':
+                stdscr.addch(draw_y,x,'E',curses.color_pair(3)|curses.A_BOLD)
+            elif ch==SPIKE:
+                stdscr.addch(draw_y,x,SPIKE,curses.color_pair(4))
+            elif ch==SLOW:
+                stdscr.addch(draw_y,x,SLOW,curses.color_pair(5))
             else:
-                stdscr.addch(y+1, x, ch, curses.color_pair(3))
+                stdscr.addch(draw_y,x,'.',curses.color_pair(1))
+
+    # Monsters
+    for m in monsters:
+        if not is_fog_room(level) or max(abs(m.y-py),abs(m.x-px))<=fog_radius:
+            stdscr.addch(m.y+1,m.x,'M',curses.color_pair(6)|curses.A_BOLD)
+
     stdscr.refresh()
 
+# =========================
+# Intro
+# =========================
+def intro_screen(stdscr):
+    stdscr.clear()
+    h,w = stdscr.getmaxyx()
+    lines = [
+        "DUNGEON ESCAPE",
+        "",
+        "Goal: Reach the exit 'E' in each room.",
+        "",
+        "Controls: W/A/S/D to move, Q to quit",
+        "",
+        "Level 50: Boss Monster Challenge!",
+        "",
+        "Press ENTER to start..."
+    ]
+    start_y = (h-len(lines))//2
+    for i,line in enumerate(lines):
+        stdscr.addstr(start_y+i,(w-len(line))//2,line,curses.A_BOLD if i==0 else 0)
+    stdscr.refresh()
+    while True:
+        key = stdscr.getch()
+        if key in (10,13): break
+
+# =========================
+# Level 50 Flashing Intro
+# =========================
+def level50_intro(stdscr):
+    h,w = stdscr.getmaxyx()
+    msg = "FINAL CHALLENGE! SURVIVE!"
+    for _ in range(6):
+        stdscr.clear()
+        stdscr.refresh()
+        time.sleep(0.3)
+        stdscr.addstr(h//2,(w-len(msg))//2,msg,curses.A_BLINK|curses.A_BOLD)
+        stdscr.refresh()
+        time.sleep(0.3)
+
+# =========================
+# Main Loop
+# =========================
 def main(stdscr):
+    intro_screen(stdscr)
     curses.curs_set(0)
     curses.start_color()
-    curses.init_pair(1, curses.COLOR_YELLOW, curses.COLOR_BLACK)  # Player
-    curses.init_pair(2, curses.COLOR_GREEN, curses.COLOR_BLACK)   # Exit
-    curses.init_pair(3, curses.COLOR_WHITE, curses.COLOR_BLACK)   # Walls/floor
+    curses.use_default_colors()
+    curses.init_pair(1,curses.COLOR_WHITE,-1)   # walls
+    curses.init_pair(2,curses.COLOR_GREEN,-1)   # player
+    curses.init_pair(3,curses.COLOR_RED,-1)     # exit
+    curses.init_pair(4,curses.COLOR_MAGENTA,-1) # spikes
+    curses.init_pair(5,curses.COLOR_CYAN,-1)    # slow
+    curses.init_pair(6,curses.COLOR_YELLOW,-1)  # monsters
+    curses.init_pair(7,curses.COLOR_BLUE,-1)    # glow
 
-    intro_screen(stdscr)  # Show intro
+    stdscr.nodelay(True)
+    stdscr.timeout(50)
 
-    room_num = 1
-    width, height = ROOM_WIDTH, ROOM_HEIGHT
-    room, room_type, player_y, player_x = generate_room(room_num, width, height)
+    level = 50
+    width,height = 6,6
+    start_time = time.time()
+    last_monster_move = time.time()
+    glow_timer = None
+
+    room, room_type, py, px, monsters, exit_pos = generate_room(level,width,height)
+    fog_radius = get_fog_radius(level)
+    level50_start = None
 
     while True:
-        draw_room(stdscr, room, player_y, player_x, room_num, room_type)
-        key = stdscr.getkey().lower()
-        new_y, new_x = player_y, player_x
+        now = time.time()
 
-        if key == 'w': new_y -= 1
-        elif key == 's': new_y += 1
-        elif key == 'a': new_x -= 1
-        elif key == 'd': new_x += 1
-        elif key == 'q': break  # Quit
+        # Monster movement
+        if now - last_monster_move > 0.6:
+            smart = (level==50)
+            for m in monsters:
+                m.move_towards_player(room, py, px, fog_radius, smart=smart)
+            last_monster_move = now
+            glow_timer = now  # trigger glow effect
 
-        # Move player if not wall
-        if room[new_y][new_x] != '#':
-            player_y, player_x = new_y, new_x
+        # Spawn exit after 30s in level 50
+        if level==50 and level50_start is None:
+            level50_start = now
+            level50_intro(stdscr)
+        if level==50 and now - level50_start >= 30:
+            ey,ex = exit_pos
+            room[ey][ex] = 'E'
 
-        # Check if reached exit
-        if room[player_y][player_x] == 'E':
-            room_num += 1
-            # Increase room size every 1–2 levels
-            if room_num % 2 == 0:
-                width = min(width+1, MAX_ROOM_WIDTH)
-                height = min(height+1, MAX_ROOM_HEIGHT)
-            room, room_type, player_y, player_x = generate_room(room_num, width, height)
+        draw_room(stdscr, room, py, px, level, room_type, fog_radius, monsters, start_time, glow_timer)
+
+        key = stdscr.getch()
+        ny,nx = py,px
+        if key == ord('w'): ny-=1
+        elif key == ord('s'): ny+=1
+        elif key == ord('a'): nx-=1
+        elif key == ord('d'): nx+=1
+        elif key == ord('q'): break
+
+        if 0<=ny<len(room) and 0<=nx<len(room[0]) and room[ny][nx]!='#':
+            py,px = ny,nx
+            tile = room[ny][nx]
+
+            if tile==SPIKE:
+                level=max(1,level-1)
+                room,room_type,py,px,monsters,exit_pos = generate_room(level,width,height)
+                fog_radius = get_fog_radius(level)
+                continue
+
+            if tile==SLOW: time.sleep(0.3)
+
+            if tile=='E':
+                if level==50:
+                    stdscr.clear()
+                    stdscr.addstr(10,10,"YOU BEAT THE FINAL BOSS! VICTORY!",curses.A_BOLD)
+                    stdscr.refresh()
+                    time.sleep(3)
+                    break
+                level+=1
+                if width<MAX_ROOM_WIDTH and height<MAX_ROOM_HEIGHT and level%2==0:
+                    width+=1; height+=1
+                room,room_type,py,px,monsters,exit_pos = generate_room(level,width,height)
+                fog_radius = get_fog_radius(level)
+                continue
+
+        # Monster collision
+        for m in monsters:
+            if (m.y,m.x)==(py,px):
+                level=max(1,level-1)
+                room,room_type,py,px,monsters,exit_pos = generate_room(level,width,height)
+                fog_radius = get_fog_radius(level)
+                break
 
 curses.wrapper(main)
